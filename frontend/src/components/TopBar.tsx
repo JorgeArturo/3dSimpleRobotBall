@@ -7,14 +7,16 @@ import {
   PanelRight,
   RefreshCw,
 } from "lucide-react";
-import type { DesignMetadata, MeshQuality } from "../types/design";
+import type { AppMode, DesignMetadata, MeshQuality } from "../types/design";
 
 interface TopBarProps {
+  mode: AppMode;
   design: DesignMetadata | null;
   quality: MeshQuality;
   loading: boolean;
   showLeftPanel: boolean;
   showRightPanel: boolean;
+  onChangeMode: (mode: AppMode) => void;
   onOpenModal: () => void;
   onChangeQuality: (q: MeshQuality) => void;
   onReload: () => void;
@@ -23,11 +25,13 @@ interface TopBarProps {
 }
 
 export function TopBar({
+  mode,
   design,
   quality,
   loading,
   showLeftPanel,
   showRightPanel,
+  onChangeMode,
   onOpenModal,
   onChangeQuality,
   onReload,
@@ -43,7 +47,7 @@ export function TopBar({
           </div>
           <div>
             <div className="brand-title">RobotBall 3D Studio</div>
-            <div className="brand-sub">Visor CAD SolidCraft (.scprt)</div>
+            <div className="brand-sub">Equilibrio 3 Motores · CAD .scprt</div>
           </div>
         </div>
 
@@ -56,6 +60,25 @@ export function TopBar({
             </span>
           </div>
         )}
+      </div>
+
+      <div className="topbar-center">
+        <div className="mode-switcher">
+          <button
+            className={`mode-btn ${mode === "simulation" ? "active" : ""}`}
+            onClick={() => onChangeMode("simulation")}
+          >
+            <Activity size={14} />
+            Simulación Equilibrio
+          </button>
+          <button
+            className={`mode-btn ${mode === "cad" ? "active" : ""}`}
+            onClick={() => onChangeMode("cad")}
+          >
+            <Box size={14} />
+            Visor CAD
+          </button>
+        </div>
       </div>
 
       <div className="topbar-right">
@@ -87,14 +110,6 @@ export function TopBar({
           </button>
         )}
 
-        <div
-          className="phase-badge"
-          title="Siguiente etapa: simulación física de equilibrio del robot con 3 motores omnidireccionales"
-        >
-          <Activity size={13} />
-          Simulación (Fase 2)
-        </div>
-
         <button
           className={`btn btn-icon ${showLeftPanel ? "active" : ""}`}
           onClick={onToggleLeftPanel}
@@ -105,7 +120,7 @@ export function TopBar({
         <button
           className={`btn btn-icon ${showRightPanel ? "active" : ""}`}
           onClick={onToggleRightPanel}
-          title="Mostrar/ocultar inspector CAD"
+          title="Mostrar/ocultar panel derecho"
         >
           <PanelRight size={15} />
         </button>

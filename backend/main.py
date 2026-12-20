@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException, Query, Request
+import asyncio
+import json
+
+from fastapi import FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 
@@ -10,6 +13,7 @@ from .models import (
     HealthResponse,
     OpenDesignRequest,
 )
+from .physics_sim import BallbotParams, BallbotSimulation
 from .scprt_service import (
     WORKSPACE_DIR,
     find_solidcraft_cli,
@@ -144,3 +148,98 @@ def get_design_thumbnail(design_id: str) -> FileResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+def _build_sim_from_design(design_id: str | None) -> BallbotSimulation:
+    params = BallbotParams()
+    if design_id:
+        try:
+            meta = get_cached_metadata(design_id)
+            s = meta.ballbot_summary
+            if s.ball_mass_g > 10.0:
+                params.ball_mass_kg = s.ball_mass_g / 1000.0
+            if s.chassis_mass_g > 10.0:
+                params.chassis_mass_kg = s.chassis_mass_g / 1000.0
+            if s.ball_diameter_mm and s.ball_diameter_mm > 10.0:
+                params.ball_radius_m = s.ball_diameter_mm / 2000.0
+            if s.omni_diameter_mm and s.omni_diameter_mm > 5.0:
+                params.wheel_radius_m = s.omni_diameter_mm / 2000.0
+            if s.chassis_com_height_mm > 20.0:
+                params.chassis_com_height_m = s.chassis_com_height_mm / 1000.0
+            if len(s.wheels) == 3:
+                params.wheel_axes = [list(w.axis_unit) for w in s.wheels]
+        except Exception:
+            pass
+    return BallbotSimulation(params)
+
+
+@app.websocket("/ws/sim")
+async def simulation_ws(websocket: WebSocket, design_id: str | None = None) -> None:
+    await websocket.accept()
+    sim = _build_sim_from_design(design_id)
+
+    async def recv_loop() -> None:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            action = msg.get("type")
+            if action == "input":
+                sim.set_input(
+                    keys=msg.get("keys"),
+                    speed_scale=msg.get("speed_scale"),
+                )
+            elif action == "coord_frame":
+                sim.set_coord_frame(
+                    yaw_deg=msg.get("yaw_deg"),
+                    set_origin_here=bool(msg.get("set_origin_here", False)),
+                    reset_origin=bool(msg.get("reset_origin", False)),
+                )
+            elif action == "impulse":
+                sim.apply_impulse(
+                    dir_x=float(msg.get("dir_x", 1.0)),
+                    dir_y=float(msg.get("dir_y", 0.0)),
+                    strength_deg_s=float(msg.get("strength_deg_s", 48.0)),
+                )
+            elif action == "reset":
+                sim.reset()
+            elif action == "pause":
+                sim.paused = bool(msg.get("paused", not sim.paused))
+
+    async def send_loop() -> None:
+        dt = 1.0 / 60.0
+        loop = asyncio.get_running_loop()
+        next_tick = loop.time()
+        while True:
+            sim.step(dt, substeps=4)
+            await websocket.send_text(json.dumps(sim.get_state_dict()))
+            next_tick += dt
+            delay = next_tick - loop.time()
+            if delay > 0:
+                await asyncio.sleep(delay)
+            else:
+                next_tick = loop.time()
+                await asyncio.sleep(0)
+
+    recv_task = asyncio.create_task(recv_loop())
+    send_task = asyncio.create_task(send_loop())
+    try:
+        done, pending = await asyncio.wait(
+            {recv_task, send_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        for task in done:
+            exc = task.exception()
+            if exc and not isinstance(exc, WebSocketDisconnect):
+                raise exc
+    except WebSocketDisconnect:
+        pass
+    finally:
+        for task in (recv_task, send_task):
+            if not task.done():
+                task.cancel()
+

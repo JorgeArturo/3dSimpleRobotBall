@@ -954,3 +954,226 @@ button {
   align-items: center;
   gap: 8px;
 }
+
+/* Mode Switcher */
+.mode-switcher {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-app);
+  border: 1px solid var(--border-strong);
+  gap: 3px;
+}
+
+.mode-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: all 0.14s;
+}
+
+.mode-btn:hover {
+  color: var(--text-primary);
+}
+
+.mode-btn.active {
+  background: rgba(14, 165, 233, 0.2);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: var(--accent);
+}
+
+/* Simulation Controls */
+.sim-status-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.badge-ok {
+  background: rgba(52, 211, 153, 0.15);
+  color: var(--success);
+  border: 1px solid rgba(52, 211, 153, 0.4);
+}
+
+.badge-info {
+  background: rgba(56, 189, 248, 0.16);
+  color: var(--accent);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+}
+
+.badge-warn {
+  background: rgba(251, 146, 60, 0.16);
+  color: var(--accent-warm);
+  border: 1px solid rgba(251, 146, 60, 0.45);
+}
+
+.badge-muted {
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text-muted);
+  border: 1px solid var(--border-strong);
+}
+
+.segmented-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 4px;
+  background: var(--bg-app);
+  padding: 3px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+}
+
+.seg-btn {
+  height: 26px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 0 4px;
+}
+
+.seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.seg-btn.active {
+  background: var(--bg-active);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.arrow-pad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  max-width: 210px;
+  margin: 4px auto 12px;
+}
+
+.arrow-key {
+  height: 46px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  user-select: none;
+  touch-action: none;
+  transition: transform 0.08s, background 0.1s, border-color 0.1s, box-shadow 0.1s;
+}
+
+.arrow-key:hover {
+  background: var(--bg-hover);
+  border-color: #465d82;
+}
+
+.arrow-key.pressed {
+  background: rgba(14, 165, 233, 0.28);
+  border-color: var(--accent);
+  color: #ffffff;
+  transform: scale(0.96);
+  box-shadow: 0 0 14px rgba(56, 189, 248, 0.35);
+}
+
+.arrow-key.center-stop {
+  background: var(--bg-panel-elev);
+  color: var(--text-secondary);
+}
+
+.arrow-axis {
+  font-size: 10px;
+  font-weight: 700;
+  opacity: 0.9;
+}
+
+.sim-slider-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+.sim-range {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.sim-actions-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+.motor-meter-card {
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 7px 9px;
+  margin-bottom: 7px;
+}
+
+.motor-meter-card:last-child {
+  margin-bottom: 0;
+}
+
+.motor-meter-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.bidir-bar {
+  position: relative;
+  height: 7px;
+  border-radius: 999px;
+  background: #172030;
+  overflow: hidden;
+}
+
+.bidir-center {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--border-strong);
+  z-index: 2;
+}
+
+.bidir-fill {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  border-radius: 999px;
+  transition: width 0.05s linear, left 0.05s linear;
+}
+
+.bidir-fill.pos {
+  background: linear-gradient(90deg, #0ea5e9, #38bdf8);
+}
+
+.bidir-fill.neg {
+  background: linear-gradient(90deg, #fb923c, #f97316);
+}

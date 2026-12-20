@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import type { MutableRefObject } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
@@ -11,16 +12,28 @@ import {
   Grid3x3,
   Layers,
   Maximize2,
+  Navigation,
   Upload,
+  Video,
 } from "lucide-react";
-import type { BodyInfo, CameraPreset, DesignMetadata } from "../types/design";
+import type {
+  AppMode,
+  BodyInfo,
+  CameraPreset,
+  DesignMetadata,
+  SimState,
+} from "../types/design";
 
 interface Viewport3DProps {
+  mode: AppMode;
   design: DesignMetadata | null;
   loadingDesign: boolean;
   hiddenBodies: Set<string>;
   selectedBody: string | null;
   focusRequest: { bodyName: string; seq: number } | null;
+  simStateRef: MutableRefObject<SimState | null>;
+  followRobot: boolean;
+  onToggleFollowRobot: () => void;
   onSelectBody: (bodyName: string | null) => void;
   onDropFile: (file: File) => void;
   onStatsChange?: (stats: { triangles: number; meshes: number }) => void;
@@ -33,43 +46,219 @@ interface MeshRecord {
   baseMaterial: THREE.MeshStandardMaterial;
 }
 
-/**
- * Resolves a Three.js mesh node from SolidCraft GLB back to its eval.json body name.
- */
-function resolveBodyName(
-  mesh: THREE.Object3D,
-  knownBodies: Set<string>
-): string {
+interface ArticulatedRig {
+  ballRadiusM: number;
+  ballCenterGroup: THREE.Group;
+  ballSpinGroup: THREE.Group;
+  chassisTiltGroup: THREE.Group;
+  plumbVerticalGroup: THREE.Group;
+  wheelGroups: {
+    group: THREE.Group;
+    axisThree: THREE.Vector3;
+  }[];
+}
+
+interface BodyResolverMaps {
+  knownBodies: Set<string>;
+  sanitizedToBody: Map<string, string>;
+  sanitizedParentToBody: Map<string, string>;
+}
+
+function buildBodyResolverMaps(bodies: BodyInfo[]): BodyResolverMaps {
+  const knownBodies = new Set<string>();
+  const sanitizedToBody = new Map<string, string>();
+  const sanitizedParentToBody = new Map<string, string>();
+
+  for (const b of bodies) {
+    knownBodies.add(b.name);
+    sanitizedToBody.set(THREE.PropertyBinding.sanitizeNodeName(b.name), b.name);
+
+    // Match component occurrence names like "Body4 (CSK M4x16 10.9:2)" -> parent "CSK_M4x16_1092"
+    const match = b.name.match(/^(.+?)\s+\((.+)\)$/);
+    if (match) {
+      const parentOcc = match[2];
+      sanitizedParentToBody.set(THREE.PropertyBinding.sanitizeNodeName(parentOcc), b.name);
+    }
+  }
+
+  return { knownBodies, sanitizedToBody, sanitizedParentToBody };
+}
+
+function resolveBodyName(mesh: THREE.Object3D, maps: BodyResolverMaps): string {
   const ownName = mesh.name || "";
   const parentName = mesh.parent?.name || "";
 
-  // Case 1: Component occurrence like "CSK M4x16 10.9:2" -> "Body4 (CSK M4x16 10.9:2)"
-  if (parentName && parentName.includes(":")) {
-    const combined = `${ownName} (${parentName})`;
-    if (knownBodies.has(combined)) {
-      return combined;
+  // 1. Check unique sanitized component occurrence parent (handles CSK M4x16 10.9:2..25, etc.)
+  if (parentName) {
+    const byParent = maps.sanitizedParentToBody.get(parentName);
+    if (byParent) return byParent;
+
+    // Also try unsanitized combined pattern
+    if (parentName.includes(":")) {
+      const combined = `${ownName} (${parentName})`;
+      if (maps.knownBodies.has(combined)) return combined;
     }
   }
-  if (knownBodies.has(ownName)) {
+
+  // 2. Direct exact match
+  if (maps.knownBodies.has(ownName)) {
     return ownName;
   }
-  if (parentName && knownBodies.has(parentName)) {
+
+  // 3. Direct sanitized match (handles Roller_1 (2) -> Roller_1_(2), etc.)
+  const bySanitized = maps.sanitizedToBody.get(ownName);
+  if (bySanitized) {
+    return bySanitized;
+  }
+
+  // 4. Fallback for deduplicated Three.js names like Body4_1 / Base_1
+  const stripped = ownName.replace(/_\d+$/, "");
+  if (maps.knownBodies.has(stripped)) {
+    return stripped;
+  }
+  const strippedSanitized = maps.sanitizedToBody.get(stripped);
+  if (strippedSanitized) {
+    return strippedSanitized;
+  }
+
+  if (parentName && maps.knownBodies.has(parentName)) {
     return parentName;
   }
   return ownName || parentName || "Cuerpo";
 }
 
 function cadMmToThree(pt: [number, number, number]): THREE.Vector3 {
-  // SolidCraft GLB root rotates -90 deg around X and scales by 0.001 (mm -> m)
   return new THREE.Vector3(pt[0] / 1000, pt[2] / 1000, -pt[1] / 1000);
 }
 
+function cadVecToThree(v: [number, number, number]): THREE.Vector3 {
+  return new THREE.Vector3(v[0], v[2], -v[1]).normalize();
+}
+
+function makeAxisLabelSprite(text: string, color: string, bg: string): THREE.Sprite {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 84;
+  const ctx = canvas.getContext("2d")!;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Rounded badge
+  const r = 16;
+  ctx.fillStyle = bg;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.roundRect(8, 10, canvas.width - 16, canvas.height - 20, r);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = color;
+  ctx.font = "700 34px Inter, -apple-system, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+  const sprite = new THREE.Sprite(mat);
+  sprite.scale.set(0.15, 0.049, 1);
+  sprite.renderOrder = 950;
+  return sprite;
+}
+
+function createXYCoordFrameGroup(): THREE.Group {
+  const group = new THREE.Group();
+  const len = 0.42;
+
+  // X+ arrow (Red, Forward / ArrowUp)
+  const xPosArrow = new THREE.ArrowHelper(
+    new THREE.Vector3(1, 0, 0),
+    new THREE.Vector3(0, 0.003, 0),
+    len,
+    0xf87171,
+    0.065,
+    0.036
+  );
+  group.add(xPosArrow);
+
+  // X- stem (Red muted, Backward / ArrowDown)
+  const xNegGeom = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0.003, 0),
+    new THREE.Vector3(-len * 0.72, 0.003, 0),
+  ]);
+  const xNegLine = new THREE.Line(
+    xNegGeom,
+    new THREE.LineBasicMaterial({ color: 0xf87171, transparent: true, opacity: 0.42 })
+  );
+  group.add(xNegLine);
+
+  // Y+ arrow (Green, CAD +Y = Three.js -Z, Left / ArrowLeft)
+  const yPosArrow = new THREE.ArrowHelper(
+    new THREE.Vector3(0, 0, -1),
+    new THREE.Vector3(0, 0.003, 0),
+    len,
+    0x34d399,
+    0.065,
+    0.036
+  );
+  group.add(yPosArrow);
+
+  // Y- stem (Green muted, CAD -Y = Three.js +Z, Right / ArrowRight)
+  const yNegGeom = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0.003, 0),
+    new THREE.Vector3(0, 0.003, len * 0.72),
+  ]);
+  const yNegLine = new THREE.Line(
+    yNegGeom,
+    new THREE.LineBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.42 })
+  );
+  group.add(yNegLine);
+
+  // Origin ring
+  const originRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.022, 0.03, 32),
+    new THREE.MeshBasicMaterial({
+      color: 0x38bdf8,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.8,
+    })
+  );
+  originRing.rotation.x = -Math.PI / 2;
+  originRing.position.y = 0.003;
+  group.add(originRing);
+
+  // Labels
+  const lblXPos = makeAxisLabelSprite("X+ (↑)", "#fca5a5", "rgba(15, 21, 32, 0.90)");
+  lblXPos.position.set(len + 0.08, 0.035, 0);
+  group.add(lblXPos);
+
+  const lblXNeg = makeAxisLabelSprite("X- (↓)", "#f87171", "rgba(15, 21, 32, 0.78)");
+  lblXNeg.position.set(-len * 0.72 - 0.08, 0.035, 0);
+  group.add(lblXNeg);
+
+  const lblYPos = makeAxisLabelSprite("Y+ (←)", "#6ee7b7", "rgba(15, 21, 32, 0.90)");
+  lblYPos.position.set(0, 0.035, -(len + 0.08));
+  group.add(lblYPos);
+
+  const lblYNeg = makeAxisLabelSprite("Y- (→)", "#34d399", "rgba(15, 21, 32, 0.78)");
+  lblYNeg.position.set(0, 0.035, len * 0.72 + 0.08);
+  group.add(lblYNeg);
+
+  return group;
+}
+
 export function Viewport3D({
+  mode,
   design,
   loadingDesign,
   hiddenBodies,
   selectedBody,
   focusRequest,
+  simStateRef,
+  followRobot,
+  onToggleFollowRobot,
   onSelectBody,
   onDropFile,
   onStatsChange,
@@ -91,15 +280,20 @@ export function Viewport3D({
   const controlsRef = useRef<OrbitControls | null>(null);
   const modelRootRef = useRef<THREE.Group | null>(null);
   const markersGroupRef = useRef<THREE.Group | null>(null);
+  const coordFrameRef = useRef<THREE.Group | null>(null);
+  const trailLineRef = useRef<THREE.Line | null>(null);
+  const trailPointsRef = useRef<THREE.Vector3[]>([]);
   const gridRef = useRef<THREE.GridHelper | null>(null);
-  const axesRef = useRef<THREE.AxesHelper | null>(null);
+  const rigRef = useRef<ArticulatedRig | null>(null);
   const recordsRef = useRef<MeshRecord[]>([]);
   const bodyMapRef = useRef<Map<string, BodyInfo>>(new Map());
   const selectedRef = useRef<string | null>(null);
   const hoveredRef = useRef<string | null>(null);
+  const modeRef = useRef<AppMode>(mode);
+  const followRef = useRef<boolean>(followRobot);
+  const lastRobotPosRef = useRef<THREE.Vector3>(new THREE.Vector3(0, 0.075, 0));
   const onSelectRef = useRef(onSelectBody);
 
-  // Smooth camera animation state
   const camAnimRef = useRef<{
     active: boolean;
     startTime: number;
@@ -117,6 +311,14 @@ export function Viewport3D({
   useEffect(() => {
     selectedRef.current = selectedBody;
   }, [selectedBody]);
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
+
+  useEffect(() => {
+    followRef.current = followRobot;
+  }, [followRobot]);
 
   useEffect(() => {
     const map = new Map<string, BodyInfo>();
@@ -143,45 +345,68 @@ export function Viewport3D({
     };
   };
 
-  const applyCameraPreset = (preset: CameraPreset) => {
-    const root = modelRootRef.current;
-    let center = new THREE.Vector3(0, 0.2, 0);
-    let radius = 0.24;
+  const getRobotCenterThree = (): THREE.Vector3 => {
+    const rig = rigRef.current;
+    if (rig && modeRef.current === "simulation") {
+      return rig.ballCenterGroup.position.clone().add(new THREE.Vector3(0, 0.075, 0));
+    }
+    return new THREE.Vector3(0, 0.16, 0);
+  };
 
-    if (root && root.children.length > 0) {
-      const box = new THREE.Box3().setFromObject(root);
-      if (!box.isEmpty()) {
-        box.getCenter(center);
-        const sphere = new THREE.Sphere();
-        box.getBoundingSphere(sphere);
-        radius = Math.max(sphere.radius, 0.1);
-      }
+  const applyCameraPreset = (preset: CameraPreset) => {
+    const center = getRobotCenterThree();
+    const coordYawRad =
+      modeRef.current === "simulation" && simStateRef.current
+        ? (simStateRef.current.coord_frame.yaw_deg * Math.PI) / 180
+        : 0;
+
+    if (preset === "drive") {
+      // Behind robot along user -X looking toward user +X so ArrowUp = forward, ArrowLeft = Y+ (left), ArrowRight = Y- (right)
+      const backX = -Math.cos(coordYawRad);
+      const backZ = Math.sin(coordYawRad);
+      const rightX = Math.sin(coordYawRad);
+      const rightZ = Math.cos(coordYawRad);
+      const camPos = center
+        .clone()
+        .add(new THREE.Vector3(backX * 0.56 + rightX * 0.14, 0.28, backZ * 0.56 + rightZ * 0.14));
+      animateCameraTo(camPos, center);
+      return;
     }
 
-    const dist = radius * 2.55;
+    const dist = 0.62;
     if (preset === "iso" || preset === "fit") {
       animateCameraTo(
-        new THREE.Vector3(center.x + dist * 0.72, center.y + dist * 0.52, center.z + dist * 0.72),
+        new THREE.Vector3(center.x + dist * 0.72, center.y + dist * 0.5, center.z + dist * 0.72),
         center
       );
     } else if (preset === "front") {
-      animateCameraTo(new THREE.Vector3(center.x, center.y, center.z + dist), center);
-    } else if (preset === "right") {
       animateCameraTo(new THREE.Vector3(center.x + dist, center.y, center.z), center);
+    } else if (preset === "right") {
+      animateCameraTo(new THREE.Vector3(center.x, center.y, center.z + dist), center);
     } else if (preset === "top") {
-      animateCameraTo(new THREE.Vector3(center.x, center.y + dist * 1.15, center.z + 0.001), center);
+      animateCameraTo(new THREE.Vector3(center.x - 0.06, center.y + dist * 1.3, center.z), center);
     } else if (preset === "wheels") {
-      // Focus directly on the sphere & 3 omni-wheels contact zone
-      const ballCenter = design?.ballbot_summary.ball_center_mm
-        ? cadMmToThree(design.ballbot_summary.ball_center_mm)
+      const ballPos = rigRef.current
+        ? rigRef.current.ballCenterGroup.position.clone()
         : new THREE.Vector3(0, 0.075, 0);
-      const focusTarget = ballCenter.clone().add(new THREE.Vector3(0, 0.045, 0));
+      const focusTarget = ballPos.clone().add(new THREE.Vector3(0, 0.04, 0));
       animateCameraTo(
-        focusTarget.clone().add(new THREE.Vector3(0.24, 0.09, 0.22)),
+        focusTarget.clone().add(new THREE.Vector3(-0.26, 0.12, 0.24)),
         focusTarget
       );
     }
   };
+
+  // Switch camera automatically when entering simulation mode so X+ is forward!
+  useEffect(() => {
+    if (!design) return;
+    if (mode === "simulation") {
+      applyCameraPreset("drive");
+    } else {
+      applyCameraPreset("iso");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode]);
 
   // Initialize Three.js scene once
   useEffect(() => {
@@ -193,8 +418,8 @@ export function Viewport3D({
 
     const width = host.clientWidth || 800;
     const height = host.clientHeight || 600;
-    const camera = new THREE.PerspectiveCamera(40, width / height, 0.005, 30);
-    camera.position.set(0.42, 0.36, 0.44);
+    const camera = new THREE.PerspectiveCamera(40, width / height, 0.005, 40);
+    camera.position.set(-0.56, 0.36, 0.14);
     cameraRef.current = camera;
 
     const renderer = new THREE.WebGLRenderer({
@@ -211,22 +436,20 @@ export function Viewport3D({
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     host.appendChild(renderer.domElement);
 
-    // Studio IBL environment for realistic metallic/PBR CAD reflections
     const pmrem = new THREE.PMREMGenerator(renderer);
     const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     scene.environment = envTex;
 
-    // Lighting rig
-    const hemi = new THREE.HemisphereLight(0xe2f0ff, 0x1e293b, 0.55);
+    const hemi = new THREE.HemisphereLight(0xe2f0ff, 0x1e293b, 0.58);
     scene.add(hemi);
 
     const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
-    keyLight.position.set(0.9, 1.6, 1.1);
+    keyLight.position.set(1.2, 2.2, 1.4);
     keyLight.castShadow = true;
     keyLight.shadow.mapSize.set(2048, 2048);
     keyLight.shadow.camera.near = 0.1;
-    keyLight.shadow.camera.far = 5;
-    const d = 0.45;
+    keyLight.shadow.camera.far = 10;
+    const d = 1.8;
     keyLight.shadow.camera.left = -d;
     keyLight.shadow.camera.right = d;
     keyLight.shadow.camera.top = d;
@@ -235,16 +458,16 @@ export function Viewport3D({
     scene.add(keyLight);
 
     const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.55);
-    fillLight.position.set(-1.1, 0.6, -0.8);
+    fillLight.position.set(-1.3, 0.8, -1.0);
     scene.add(fillLight);
 
     const rimLight = new THREE.DirectionalLight(0xfdba74, 0.35);
-    rimLight.position.set(0.2, 0.35, -1.2);
+    rimLight.position.set(0.2, 0.5, -1.4);
     scene.add(rimLight);
 
-    // Ground shadow catcher
+    // Large shadow floor (8m x 8m)
     const shadowFloor = new THREE.Mesh(
-      new THREE.PlaneGeometry(3, 3),
+      new THREE.PlaneGeometry(12, 12),
       new THREE.ShadowMaterial({ opacity: 0.32 })
     );
     shadowFloor.rotation.x = -Math.PI / 2;
@@ -252,17 +475,28 @@ export function Viewport3D({
     shadowFloor.receiveShadow = true;
     scene.add(shadowFloor);
 
-    // Ground CAD grid (in meters: 1.2m x 1.2m, 24 divisions = 50mm per cell)
-    const grid = new THREE.GridHelper(1.2, 24, 0x334155, 0x1e293b);
+    // Ground grid: 6m x 6m, 60 divisions = 100mm (10cm) cells
+    const grid = new THREE.GridHelper(6.0, 60, 0x334155, 0x1a2333);
     grid.position.y = 0;
     scene.add(grid);
     gridRef.current = grid;
 
-    // Origin XYZ axes
-    const axes = new THREE.AxesHelper(0.14);
-    axes.position.set(0, 0.001, 0);
-    scene.add(axes);
-    axesRef.current = axes;
+    // Interactive XY coordinate frame on floor
+    const coordFrame = createXYCoordFrameGroup();
+    scene.add(coordFrame);
+    coordFrameRef.current = coordFrame;
+
+    // Trajectory trail line
+    const trailGeom = new THREE.BufferGeometry();
+    const trailMat = new THREE.LineBasicMaterial({
+      color: 0x38bdf8,
+      transparent: true,
+      opacity: 0.72,
+    });
+    const trailLine = new THREE.Line(trailGeom, trailMat);
+    trailLine.frustumCulled = false;
+    scene.add(trailLine);
+    trailLineRef.current = trailLine;
 
     // Containers
     const modelRoot = new THREE.Group();
@@ -273,17 +507,16 @@ export function Viewport3D({
     scene.add(markersGroup);
     markersGroupRef.current = markersGroup;
 
-    // Orbit Controls
+    // OrbitControls
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.08;
     controls.minDistance = 0.08;
-    controls.maxDistance = 4.0;
-    controls.target.set(0, 0.2, 0);
+    controls.maxDistance = 6.0;
+    controls.target.set(0, 0.15, 0);
     controls.update();
     controlsRef.current = controls;
 
-    // Cancel camera preset animation if user interacts
     const onControlStart = () => {
       if (camAnimRef.current) {
         camAnimRef.current.active = false;
@@ -291,7 +524,7 @@ export function Viewport3D({
     };
     controls.addEventListener("start", onControlStart);
 
-    // Raycasting for hover & click selection
+    // Raycasting
     const raycaster = new THREE.Raycaster();
     const pointer = new THREE.Vector2();
     let downX = 0;
@@ -319,8 +552,7 @@ export function Viewport3D({
 
     const onPointerUp = (ev: PointerEvent) => {
       if (ev.button !== 0) return;
-      const moveDist = Math.hypot(ev.clientX - downX, ev.clientY - downY);
-      if (moveDist > 5) return; // was an orbit drag
+      if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 5) return;
       const hit = pickMesh(ev);
       onSelectRef.current(hit ? hit.bodyName : null);
     };
@@ -339,7 +571,6 @@ export function Viewport3D({
     renderer.domElement.addEventListener("pointerup", onPointerUp);
     renderer.domElement.addEventListener("pointermove", onPointerMove);
 
-    // ResizeObserver
     const ro = new ResizeObserver(() => {
       if (!host) return;
       const w = host.clientWidth;
@@ -351,10 +582,105 @@ export function Viewport3D({
     });
     ro.observe(host);
 
-    // Render loop
+    // Reusable temp quaternions to keep 60fps GC-free
+    const qRotZ = new THREE.Quaternion();
+    const qRotX = new THREE.Quaternion();
+    const qYaw = new THREE.Quaternion();
+    const qTilt = new THREE.Quaternion();
+    const axisZ = new THREE.Vector3(0, 0, 1);
+    const axisX = new THREE.Vector3(1, 0, 0);
+    const axisY = new THREE.Vector3(0, 1, 0);
+
     let rafId = 0;
     const renderLoop = () => {
       rafId = requestAnimationFrame(renderLoop);
+
+      const rig = rigRef.current;
+      const sim = simStateRef.current;
+
+      if (rig) {
+        if (modeRef.current === "simulation" && sim) {
+          // 1. Update ball center position on floor (CAD X,Y -> Three X, -Z)
+          const rx = sim.world_pos_m[0];
+          const rz = -sim.world_pos_m[1];
+          rig.ballCenterGroup.position.set(rx, rig.ballRadiusM, rz);
+
+          // 2. Update ball 3D spin quaternion (CAD [w,x,y,z] -> Three [x, z, -y, w])
+          const [qw, qx, qy, qz] = sim.ball_quat_cad;
+          rig.ballSpinGroup.quaternion.set(qx, qz, -qy, qw);
+
+          // 3. Update chassis tilt + yaw around ball center
+          const [leanX, leanY] = sim.lean_rad;
+          qRotZ.setFromAxisAngle(axisZ, -leanX);
+          qRotX.setFromAxisAngle(axisX, -leanY);
+          qYaw.setFromAxisAngle(axisY, sim.yaw_rad);
+          qTilt.copy(qRotZ).multiply(qRotX);
+          rig.chassisTiltGroup.quaternion.copy(qTilt).multiply(qYaw);
+
+          // 4. Spin all 3 synchronized omni-wheels (hub + 8 rollers each) around exact CAD axes
+          for (let i = 0; i < rig.wheelGroups.length; i++) {
+            const wg = rig.wheelGroups[i];
+            const ang = sim.wheel_angles_rad[i] ?? 0;
+            wg.group.quaternion.setFromAxisAngle(wg.axisThree, ang);
+          }
+
+          // 5. Update user XY coordinate floor frame
+          if (coordFrameRef.current) {
+            coordFrameRef.current.position.set(
+              sim.coord_frame.origin_m[0],
+              0.002,
+              -sim.coord_frame.origin_m[1]
+            );
+            coordFrameRef.current.rotation.y = (sim.coord_frame.yaw_deg * Math.PI) / 180;
+          }
+
+          // 6. Update trajectory trail
+          if (trailLineRef.current) {
+            const pts = trailPointsRef.current;
+            if (sim.t < 0.05 && pts.length > 2) {
+              pts.length = 0;
+            }
+            const curPt = new THREE.Vector3(rx, 0.004, rz);
+            const lastPt = pts[pts.length - 1];
+            if (!lastPt || lastPt.distanceToSquared(curPt) > 0.00015) {
+              pts.push(curPt);
+              if (pts.length > 320) pts.shift();
+              trailLineRef.current.geometry.setFromPoints(pts);
+            }
+            trailLineRef.current.visible = true;
+          }
+
+          // 7. Follow camera smoothly without overriding user orbit
+          const prevPos = lastRobotPosRef.current;
+          const dx = rx - prevPos.x;
+          const dz = rz - prevPos.z;
+          if (followRef.current && (Math.abs(dx) > 1e-6 || Math.abs(dz) > 1e-6)) {
+            if (!camAnimRef.current?.active) {
+              camera.position.x += dx;
+              camera.position.z += dz;
+              controls.target.x += dx;
+              controls.target.z += dz;
+            }
+          }
+          prevPos.set(rx, rig.ballRadiusM, rz);
+        } else {
+          // CAD inspection mode: reset articulated pose to static origin
+          rig.ballCenterGroup.position.set(0, rig.ballRadiusM, 0);
+          rig.ballSpinGroup.quaternion.identity();
+          rig.chassisTiltGroup.quaternion.identity();
+          for (const wg of rig.wheelGroups) {
+            wg.group.quaternion.identity();
+          }
+          if (coordFrameRef.current) {
+            coordFrameRef.current.position.set(0, 0.002, 0);
+            coordFrameRef.current.rotation.y = 0;
+          }
+          if (trailLineRef.current) {
+            trailLineRef.current.visible = false;
+          }
+          lastRobotPosRef.current.set(0, rig.ballRadiusM, 0);
+        }
+      }
 
       const anim = camAnimRef.current;
       if (anim && anim.active) {
@@ -387,18 +713,16 @@ export function Viewport3D({
         host.removeChild(renderer.domElement);
       }
     };
-  }, []);
+  }, [simStateRef]);
 
-  // Load GLB model when design changes
+  // Load GLB model and assemble articulated Ball + 3 Omni-Wheel rig
   useEffect(() => {
     const modelRoot = modelRootRef.current;
     const markersGroup = markersGroupRef.current;
     if (!modelRoot || !markersGroup) return;
 
-    // Clear previous meshes
     while (modelRoot.children.length > 0) {
-      const child = modelRoot.children[0];
-      modelRoot.remove(child);
+      modelRoot.remove(modelRoot.children[0]);
     }
     for (const rec of recordsRef.current) {
       rec.mesh.geometry?.dispose();
@@ -406,6 +730,11 @@ export function Viewport3D({
       rec.baseMaterial.dispose();
     }
     recordsRef.current = [];
+    rigRef.current = null;
+    trailPointsRef.current = [];
+    if (trailLineRef.current) {
+      trailLineRef.current.geometry.setFromPoints([]);
+    }
 
     while (markersGroup.children.length > 0) {
       markersGroup.remove(markersGroup.children[0]);
@@ -421,18 +750,68 @@ export function Viewport3D({
     setModelError(null);
 
     const loader = new GLTFLoader();
-    const knownBodies = new Set(design.bodies.map((b) => b.name));
+    const resolverMaps = buildBodyResolverMaps(design.bodies);
     const subsystemByBody = new Map(design.bodies.map((b) => [b.name, b.subsystem]));
+
+    // Map each wheel hub + its 8 rollers to wheel index 0, 1, 2
+    const summary = design.ballbot_summary;
+    const wheelIndexByBody = new Map<string, number>();
+    summary.wheels.forEach((w, idx) => {
+      wheelIndexByBody.set(w.wheel_name, idx);
+      for (const rName of w.roller_names) {
+        wheelIndexByBody.set(rName, idx);
+      }
+    });
 
     loader.load(
       design.model_url,
       (gltf) => {
         if (cancelled) return;
-        const root = gltf.scene;
+        const rawScene = gltf.scene;
+        rawScene.updateMatrixWorld(true);
+
+        const ballRadiusM = (summary.ball_diameter_mm ?? 150) / 2000;
+        const ballCenterThree = summary.ball_center_mm
+          ? cadMmToThree(summary.ball_center_mm)
+          : new THREE.Vector3(0, ballRadiusM, 0);
+
+        // Build articulated scene hierarchy
+        const ballCenterGroup = new THREE.Group();
+        ballCenterGroup.position.copy(ballCenterThree);
+        modelRoot.add(ballCenterGroup);
+
+        const ballSpinGroup = new THREE.Group();
+        ballCenterGroup.add(ballSpinGroup);
+
+        const chassisTiltGroup = new THREE.Group();
+        ballCenterGroup.add(chassisTiltGroup);
+
+        // Vertical reference plumb line (stays strictly vertical with ballCenterGroup)
+        const plumbVerticalGroup = new THREE.Group();
+        ballCenterGroup.add(plumbVerticalGroup);
+
+        // Build 3 articulated wheel spin groups at exact roller-ring centers
+        const wheelGroups: { group: THREE.Group; axisThree: THREE.Vector3 }[] = [];
+        for (const w of summary.wheels) {
+          const wheelCenterThree = cadMmToThree(w.roller_ring_center_mm);
+          const wheelOffset = wheelCenterThree.clone().sub(ballCenterThree);
+          const wg = new THREE.Group();
+          wg.position.copy(wheelOffset);
+          chassisTiltGroup.add(wg);
+          wheelGroups.push({
+            group: wg,
+            axisThree: cadVecToThree(w.axis_unit),
+          });
+        }
+
+        // Update world matrices BEFORE calling .attach() so world transforms are preserved identically!
+        modelRoot.updateMatrixWorld(true);
+
         const records: MeshRecord[] = [];
+        const meshesToAttach: { mesh: THREE.Mesh; bodyName: string; subsystem: string }[] = [];
         let triCount = 0;
 
-        root.traverse((obj) => {
+        rawScene.traverse((obj) => {
           if ((obj as THREE.Mesh).isMesh) {
             const mesh = obj as THREE.Mesh;
             mesh.castShadow = true;
@@ -445,90 +824,162 @@ export function Viewport3D({
               triCount += Math.floor(geom.attributes.position.count / 3);
             }
 
-            // Clone material per mesh so selection/X-ray/wireframe never leak across instances
             const origMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
             const cloned =
               origMat instanceof THREE.MeshStandardMaterial
                 ? origMat.clone()
-                : new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.4, roughness: 0.45 });
+                : new THREE.MeshStandardMaterial({
+                    color: 0x94a3b8,
+                    metalness: 0.4,
+                    roughness: 0.45,
+                  });
             cloned.side = THREE.DoubleSide;
             mesh.material = cloned;
 
-            const bodyName = resolveBodyName(mesh, knownBodies);
+            const bodyName = resolveBodyName(mesh, resolverMaps);
             const subsystem = subsystemByBody.get(bodyName) || "other";
-
             records.push({
               mesh,
               bodyName,
               subsystem,
               baseMaterial: cloned.clone(),
             });
+            meshesToAttach.push({ mesh, bodyName, subsystem });
           }
         });
 
-        modelRoot.add(root);
-        recordsRef.current = records;
-        onStatsChange?.({ triangles: triCount, meshes: records.length });
-
-        // Build Center-of-Mass & Wheel Contact markers
-        const summary = design.ballbot_summary;
-        if (summary.overall_center_of_mass_mm) {
-          const comPos = cadMmToThree(summary.overall_center_of_mass_mm);
-          const comSphere = new THREE.Mesh(
-            new THREE.SphereGeometry(0.0085, 20, 20),
-            new THREE.MeshBasicMaterial({ color: 0x38bdf8, depthTest: false })
-          );
-          comSphere.position.copy(comPos);
-          comSphere.renderOrder = 999;
-          markersGroup.add(comSphere);
-
-          const comRing = new THREE.Mesh(
-            new THREE.RingGeometry(0.012, 0.016, 28),
-            new THREE.MeshBasicMaterial({
-              color: 0x38bdf8,
-              side: THREE.DoubleSide,
-              depthTest: false,
-            })
-          );
-          comRing.position.copy(comPos);
-          comRing.rotation.x = Math.PI / 2;
-          comRing.renderOrder = 999;
-          markersGroup.add(comRing);
-        }
-
-        // Add contact indicators between sphere and each omni wheel
-        if (summary.ball_center_mm && summary.ball_diameter_mm && summary.wheels.length > 0) {
-          const ballCenter = cadMmToThree(summary.ball_center_mm);
-          const ballRadiusM = summary.ball_diameter_mm / 2000;
-          for (const w of summary.wheels) {
-            const wPos = cadMmToThree(w.wheel_center_mm);
-            const dir = wPos.clone().sub(ballCenter).normalize();
-            const contactPt = ballCenter.clone().add(dir.clone().multiplyScalar(ballRadiusM));
-
-            const dot = new THREE.Mesh(
-              new THREE.SphereGeometry(0.005, 16, 16),
-              new THREE.MeshBasicMaterial({ color: 0xfb923c, depthTest: false })
-            );
-            dot.position.copy(contactPt);
-            dot.renderOrder = 998;
-            markersGroup.add(dot);
-
-            // Dashed line from ball center to wheel center
-            const lineGeom = new THREE.BufferGeometry().setFromPoints([ballCenter, wPos]);
-            const lineMat = new THREE.LineBasicMaterial({
-              color: 0xfb923c,
-              transparent: true,
-              opacity: 0.75,
-              depthTest: false,
-            });
-            const line = new THREE.Line(lineGeom, lineMat);
-            line.renderOrder = 997;
-            markersGroup.add(line);
+        // Attach every mesh to its exact articulated group!
+        for (const item of meshesToAttach) {
+          if (item.subsystem === "sphere") {
+            ballSpinGroup.attach(item.mesh);
+          } else if (wheelIndexByBody.has(item.bodyName)) {
+            const wIdx = wheelIndexByBody.get(item.bodyName)!;
+            wheelGroups[wIdx].group.attach(item.mesh);
+          } else {
+            chassisTiltGroup.attach(item.mesh);
           }
         }
 
+        // Add subtle high-contrast meridian rings on the sphere so 3D rolling is crystal-clear!
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: 0xe0f2fe,
+          transparent: true,
+          opacity: 0.52,
+        });
+        const rStripe = ballRadiusM + 0.0007;
+        const eqRing = new THREE.Mesh(new THREE.TorusGeometry(rStripe, 0.0012, 10, 64), ringMat);
+        eqRing.rotation.x = Math.PI / 2;
+        ballSpinGroup.add(eqRing);
+
+        const merRing1 = new THREE.Mesh(new THREE.TorusGeometry(rStripe, 0.0012, 10, 64), ringMat);
+        ballSpinGroup.add(merRing1);
+
+        const merRing2 = new THREE.Mesh(new THREE.TorusGeometry(rStripe, 0.0012, 10, 64), ringMat);
+        merRing2.rotation.y = Math.PI / 2;
+        ballSpinGroup.add(merRing2);
+
+        // Add Balance / CoM & Wheel Contact Indicators inside chassisTiltGroup + plumbVerticalGroup
+        const comHeightM = (summary.chassis_com_height_mm || 233.6) / 1000;
+
+        // Vertical reference dashed stem (always straight UP)
+        const plumbGeom = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(0, comHeightM + 0.04, 0),
+        ]);
+        const plumbLine = new THREE.Line(
+          plumbGeom,
+          new THREE.LineBasicMaterial({
+            color: 0x34d399,
+            transparent: true,
+            opacity: 0.45,
+          })
+        );
+        plumbVerticalGroup.add(plumbLine);
+
+        // Chassis tilt pendulum rod + glowing CoM marker (tilts with chassisTiltGroup!)
+        const comMarkerGroup = new THREE.Group();
+        const rodGeom = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(0, comHeightM, 0),
+        ]);
+        const rodLine = new THREE.Line(
+          rodGeom,
+          new THREE.LineBasicMaterial({
+            color: 0x38bdf8,
+            transparent: true,
+            opacity: 0.85,
+          })
+        );
+        comMarkerGroup.add(rodLine);
+
+        const comSphere = new THREE.Mesh(
+          new THREE.SphereGeometry(0.009, 20, 20),
+          new THREE.MeshBasicMaterial({ color: 0x38bdf8, depthTest: false })
+        );
+        comSphere.position.set(0, comHeightM, 0);
+        comSphere.renderOrder = 999;
+        comMarkerGroup.add(comSphere);
+
+        const comRing = new THREE.Mesh(
+          new THREE.RingGeometry(0.013, 0.017, 28),
+          new THREE.MeshBasicMaterial({
+            color: 0x38bdf8,
+            side: THREE.DoubleSide,
+            depthTest: false,
+          })
+        );
+        comRing.position.set(0, comHeightM, 0);
+        comRing.rotation.x = Math.PI / 2;
+        comRing.renderOrder = 999;
+        comMarkerGroup.add(comRing);
+
+        // Contact point spheres between ball & 3 omni wheels (tilt with chassis!)
+        for (const w of summary.wheels) {
+          const wPosLocal = cadMmToThree(w.roller_ring_center_mm).sub(ballCenterThree);
+          const dir = wPosLocal.clone().normalize();
+          const contactPt = dir.clone().multiplyScalar(ballRadiusM);
+
+          const dot = new THREE.Mesh(
+            new THREE.SphereGeometry(0.0052, 16, 16),
+            new THREE.MeshBasicMaterial({ color: 0xfb923c, depthTest: false })
+          );
+          dot.position.copy(contactPt);
+          dot.renderOrder = 998;
+          comMarkerGroup.add(dot);
+
+          const lineGeom = new THREE.BufferGeometry().setFromPoints([
+            new THREE.Vector3(0, 0, 0),
+            wPosLocal,
+          ]);
+          const line = new THREE.Line(
+            lineGeom,
+            new THREE.LineBasicMaterial({
+              color: 0xfb923c,
+              transparent: true,
+              opacity: 0.65,
+              depthTest: false,
+            })
+          );
+          line.renderOrder = 997;
+          comMarkerGroup.add(line);
+        }
+
+        chassisTiltGroup.add(comMarkerGroup);
+        markersGroup.userData.comMarkerGroup = comMarkerGroup;
+        markersGroup.userData.plumbVerticalGroup = plumbVerticalGroup;
+
+        recordsRef.current = records;
+        rigRef.current = {
+          ballRadiusM,
+          ballCenterGroup,
+          ballSpinGroup,
+          chassisTiltGroup,
+          plumbVerticalGroup,
+          wheelGroups,
+        };
+        onStatsChange?.({ triangles: triCount, meshes: records.length });
         setModelLoading(false);
-        applyCameraPreset("iso");
+        applyCameraPreset(modeRef.current === "simulation" ? "drive" : "iso");
       },
       undefined,
       (err) => {
@@ -542,22 +993,29 @@ export function Viewport3D({
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [design?.design_id]);
 
-  // Sync grid, axes, and markers visibility
+  // Sync grid, XY axes, and CoM/contact markers visibility
   useEffect(() => {
     if (gridRef.current) gridRef.current.visible = showGrid;
   }, [showGrid]);
 
   useEffect(() => {
-    if (axesRef.current) axesRef.current.visible = showAxes;
+    if (coordFrameRef.current) coordFrameRef.current.visible = showAxes;
   }, [showAxes]);
 
   useEffect(() => {
-    if (markersGroupRef.current) markersGroupRef.current.visible = showMarkers;
-  }, [showMarkers]);
+    const mg = markersGroupRef.current;
+    if (mg?.userData.comMarkerGroup) {
+      mg.userData.comMarkerGroup.visible = showMarkers;
+    }
+    if (mg?.userData.plumbVerticalGroup) {
+      mg.userData.plumbVerticalGroup.visible = showMarkers;
+    }
+  }, [showMarkers, modelLoading]);
 
-  // Sync per-body visibility, wireframe, X-ray structure, selection & hover highlight
+  // Sync per-body visibility, wireframe, X-ray, selection & hover highlight
   useEffect(() => {
     for (const rec of recordsRef.current) {
       rec.mesh.visible = !hiddenBodies.has(rec.bodyName);
@@ -567,7 +1025,10 @@ export function Viewport3D({
       const isSelected = selectedBody === rec.bodyName;
       const isHovered = hoveredBody === rec.bodyName;
       const isXrayTarget =
-        xrayStructure && (rec.subsystem === "structure" || rec.subsystem === "fasteners" || rec.subsystem === "sensors");
+        xrayStructure &&
+        (rec.subsystem === "structure" ||
+          rec.subsystem === "fasteners" ||
+          rec.subsystem === "sensors");
 
       mat.wireframe = wireframe;
       if (isXrayTarget && !isSelected) {
@@ -594,7 +1055,7 @@ export function Viewport3D({
     }
   }, [hiddenBodies, wireframe, xrayStructure, selectedBody, hoveredBody, modelLoading]);
 
-  // Handle focus on a specific body
+  // Focus on specific body
   useEffect(() => {
     if (!focusRequest) return;
     const matches = recordsRef.current.filter((r) => r.bodyName === focusRequest.bodyName);
@@ -637,18 +1098,21 @@ export function Viewport3D({
         }
       }}
     >
-      {/* Floating CAD Toolbar */}
+      {/* Floating Viewport Toolbar */}
       <div className="viewport-toolbar">
+        {mode === "simulation" && (
+          <button
+            className="vp-btn active"
+            onClick={() => applyCameraPreset("drive")}
+            title="Vista de conducción alineada con X+ al frente (↑)"
+          >
+            <Navigation size={13} /> Vista XY
+          </button>
+        )}
         <button className="vp-btn" onClick={() => applyCameraPreset("iso")} title="Vista isométrica">
           <Box size={14} /> Iso
         </button>
-        <button className="vp-btn" onClick={() => applyCameraPreset("front")} title="Vista frontal">
-          Frontal
-        </button>
-        <button className="vp-btn" onClick={() => applyCameraPreset("right")} title="Vista lateral">
-          Lateral
-        </button>
-        <button className="vp-btn" onClick={() => applyCameraPreset("top")} title="Vista superior">
+        <button className="vp-btn" onClick={() => applyCameraPreset("top")} title="Vista superior XY">
           Superior
         </button>
         <button
@@ -664,10 +1128,20 @@ export function Viewport3D({
 
         <div className="vp-divider" />
 
+        {mode === "simulation" && (
+          <button
+            className={`vp-btn ${followRobot ? "active" : ""}`}
+            onClick={onToggleFollowRobot}
+            title="Seguir al robot automáticamente con la cámara"
+          >
+            <Video size={14} /> Seguir
+          </button>
+        )}
+
         <button
           className={`vp-btn ${xrayStructure ? "warm-active" : ""}`}
           onClick={() => setXrayStructure((v) => !v)}
-          title="Hacer translúcida la estructura para inspeccionar motores y ruedas"
+          title="Hacer translúcida la estructura"
         >
           <Eye size={14} /> Rayos X
         </button>
@@ -681,7 +1155,7 @@ export function Viewport3D({
         <button
           className={`vp-btn ${showMarkers ? "active" : ""}`}
           onClick={() => setShowMarkers((v) => !v)}
-          title="Mostrar centro de masa y puntos de contacto rueda-esfera"
+          title="Mostrar centro de masa, plomada vertical y contacto rueda-esfera"
         >
           <Crosshair size={14} /> CoM / Contacto
         </button>
@@ -695,9 +1169,9 @@ export function Viewport3D({
         <button
           className={`vp-btn ${showAxes ? "active" : ""}`}
           onClick={() => setShowAxes((v) => !v)}
-          title="Mostrar ejes de coordenadas XYZ"
+          title="Mostrar ejes XY de dirección (X+ ↑, X- ↓, Y+ ←, Y- →)"
         >
-          XYZ
+          XY
         </button>
       </div>
 
@@ -716,29 +1190,27 @@ export function Viewport3D({
         </div>
       )}
 
-      {/* Loading State */}
+      {/* Loading Overlay */}
       {(loadingDesign || modelLoading) && (
         <div className="viewport-overlay-center">
           <div className="spinner" />
           <div style={{ fontWeight: 600 }}>
             {loadingDesign
               ? "Procesando archivo .scprt en el backend Python..."
-              : "Cargando geometría 3D..."}
+              : "Articulando esfera y 3 ruedas omnidireccionales..."}
           </div>
           <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-            Evaluando sólidos, materiales PBR y puntos de contacto
+            Calculando ejes de motor, puntos de contacto y controlador de equilibrio
           </div>
         </div>
       )}
 
-      {/* Model Error */}
       {modelError && !loadingDesign && !modelLoading && (
         <div className="viewport-overlay-center">
           <div className="error-banner">{modelError}</div>
         </div>
       )}
 
-      {/* Drag & Drop Overlay */}
       {draggingFile && (
         <div className="viewport-drop-overlay">
           <Upload size={34} color="var(--accent)" />

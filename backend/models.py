@@ -68,6 +68,10 @@ class WheelContactInfo(BaseModel):
     wheel_name: str
     motor_name: Optional[str] = None
     wheel_center_mm: list[float]
+    roller_ring_center_mm: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    axis_unit: list[float] = Field(default_factory=lambda: [0.0, 0.0, 1.0])
+    tangent_unit: list[float] = Field(default_factory=lambda: [0.0, -1.0, 0.0])
+    roller_names: list[str] = Field(default_factory=list)
     azimuth_deg: float
     elevation_deg: float
     distance_to_ball_center_mm: float
@@ -84,6 +88,7 @@ class BallbotGeometrySummary(BaseModel):
     total_robot_mass_g: float = 0.0
     chassis_mass_g: float = 0.0
     ball_mass_g: float = 0.0
+    chassis_com_height_mm: float = 233.6
     overall_center_of_mass_mm: list[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
     overall_bbox_mm: Optional[BoundingBox3D] = None
     wheels: list[WheelContactInfo] = Field(default_factory=list)

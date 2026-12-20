@@ -286,19 +286,48 @@ def _build_ballbot_summary(
     servos = [b for b in bodies if b.name.lower().startswith("servo_") or b.name.lower().startswith("motor_")]
     rollers = [b for b in bodies if "roller" in b.name.lower()]
 
+    sorted_hubs = sorted(omni_hubs, key=lambda b: b.name)
+    # Assign each roller to its nearest omni hub
+    rollers_by_hub: list[list[BodyInfo]] = [[] for _ in sorted_hubs]
+    for r in rollers:
+        if not sorted_hubs:
+            break
+        dists = [math.dist(r.center_of_mass, h.center_of_mass) for h in sorted_hubs]
+        best_idx = dists.index(min(dists))
+        rollers_by_hub[best_idx].append(r)
+
     wheels: list[WheelContactInfo] = []
-    for idx, hub in enumerate(sorted(omni_hubs, key=lambda b: b.name)):
+    for idx, hub in enumerate(sorted_hubs):
+        my_rollers = rollers_by_hub[idx]
+        if my_rollers:
+            rcx = sum(r.center_of_mass[0] for r in my_rollers) / len(my_rollers)
+            rcy = sum(r.center_of_mass[1] for r in my_rollers) / len(my_rollers)
+            rcz = sum(r.center_of_mass[2] for r in my_rollers) / len(my_rollers)
+        else:
+            rcx, rcy, rcz = hub.center_of_mass
+
         cx, cy, cz = hub.center_of_mass
         bx, by, bz = ball_center if ball_center else (0.0, 0.0, 0.0)
-        dx, dy, dz = cx - bx, cy - by, cz - bz
+        dx, dy, dz = rcx - bx, rcy - by, rcz - bz
         horiz = math.hypot(dx, dy)
         dist = math.sqrt(dx * dx + dy * dy + dz * dz)
-        az_deg = math.degrees(math.atan2(dy, dx))
+        az_rad = math.atan2(dy, dx)
+        az_deg = math.degrees(az_rad)
         if az_deg < 0:
             az_deg += 360.0
         if abs(az_deg - 360.0) < 0.05:
             az_deg = 0.0
-        el_deg = math.degrees(math.atan2(dz, horiz)) if horiz > 1e-6 else 90.0
+        el_rad = math.atan2(dz, horiz) if horiz > 1e-6 else math.pi / 2.0
+        el_deg = math.degrees(el_rad)
+
+        # Exact CAD motor shaft axis a_i (perpendicular to radial ball->wheel vector in vertical meridian plane)
+        ax = -math.sin(el_rad) * math.cos(az_rad)
+        ay = -math.sin(el_rad) * math.sin(az_rad)
+        az = math.cos(el_rad)
+        # Active drive tangent t_i = u_i x a_i = (sin(beta), -cos(beta), 0)
+        tx = math.sin(az_rad)
+        ty = -math.cos(az_rad)
+        tz = 0.0
 
         est_gap = 0.0
         if ball_d is not None and omni_d is not None:
@@ -314,6 +343,10 @@ def _build_ballbot_summary(
                 wheel_name=hub.name,
                 motor_name=motor_match,
                 wheel_center_mm=[_clean_zero(cx, 2), _clean_zero(cy, 2), _clean_zero(cz, 2)],
+                roller_ring_center_mm=[_clean_zero(rcx, 2), _clean_zero(rcy, 2), _clean_zero(rcz, 2)],
+                axis_unit=[_clean_zero(ax, 5), _clean_zero(ay, 5), _clean_zero(az, 5)],
+                tangent_unit=[_clean_zero(tx, 5), _clean_zero(ty, 5), _clean_zero(tz, 5)],
+                roller_names=[r.name for r in my_rollers],
                 azimuth_deg=_clean_zero(az_deg, 1),
                 elevation_deg=_clean_zero(el_deg, 1),
                 distance_to_ball_center_mm=_clean_zero(dist, 2),
@@ -323,7 +356,14 @@ def _build_ballbot_summary(
 
     total_mass = sum(b.mass_g for b in bodies)
     ball_mass = ball_body.mass_g if ball_body else 0.0
-    chassis_mass = max(0.0, total_mass - ball_mass)
+    chassis_bodies = [b for b in bodies if b is not ball_body]
+    chassis_mass = sum(b.mass_g for b in chassis_bodies)
+    bz_mm = ball_center[2] if ball_center else 75.0
+    if chassis_mass > 1e-9:
+        chassis_com_z = sum(b.mass_g * b.center_of_mass[2] for b in chassis_bodies) / chassis_mass
+        chassis_com_height_mm = _clean_zero(max(40.0, chassis_com_z - bz_mm), 2)
+    else:
+        chassis_com_height_mm = 233.6
 
     if total_mass > 1e-9:
         com = [
@@ -350,6 +390,7 @@ def _build_ballbot_summary(
         total_robot_mass_g=round(total_mass, 2),
         chassis_mass_g=round(chassis_mass, 2),
         ball_mass_g=round(ball_mass, 2),
+        chassis_com_height_mm=chassis_com_height_mm,
         overall_center_of_mass_mm=com,
         overall_bbox_mm=overall_bbox,
         wheels=wheels,
