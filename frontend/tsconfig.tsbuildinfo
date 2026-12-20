@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/api/client.ts","./src/components/assemblytree.tsx","./src/components/fileopenmodal.tsx","./src/components/inspectorpanel.tsx","./src/components/statusbar.tsx","./src/components/topbar.tsx","./src/components/viewport3d.tsx","./src/types/design.ts"],"version":"5.9.3"}
